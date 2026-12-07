@@ -22,7 +22,8 @@ async function readStdinJson() {
   }
 }
 
-const input = await readStdinJson();
+const rawInput = await readStdinJson();
+const input = rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput) ? rawInput : {};
 const userPrompt = String(input.prompt || '').trim();
 const sessionId = String(input.session_id || 'default').replace(/[^a-zA-Z0-9_-]/g, '_');
 
@@ -61,7 +62,13 @@ const promptHash = crypto
   .update(JSON.stringify({ recent: recentSlice, prompt: userPrompt }))
   .digest('hex');
 
-if (state.cache[promptHash]) {
+if (Object.hasOwn(state.cache, promptHash)) {
+  try {
+    state.recentPrompts = [...state.recentPrompts.slice(-2), userPrompt.slice(0, 200)];
+    fs.writeFileSync(stateFile, JSON.stringify(state));
+  } catch {
+    // Ignore temp file write errors
+  }
   process.stdout.write(JSON.stringify(state.cache[promptHash]) + '\n');
   process.exit(0);
 }
@@ -120,6 +127,12 @@ if (process.env.ANTHROPIC_API_KEY) {
   }
 }
 
+function quoteWinCmdArg(arg) {
+  const clean = String(arg).replace(/[\r\n]/g, '');
+  if (/^[a-zA-Z0-9._:/-]+$/.test(clean)) return clean;
+  return `"${clean.replace(/"/g, '\\"')}"`;
+}
+
 // Path B: Fallback to `claude -p --model sonnet` CLI
 if (!rawReply) {
   const cliArgs = [
@@ -141,7 +154,8 @@ if (!rawReply) {
     proc.error &&
     (proc.error.code === 'ENOENT' || proc.error.code === 'EINVAL')
   ) {
-    proc = spawnSync('claude', cliArgs, { ...spawnOpts, shell: true });
+    const winCmd = ['claude', ...cliArgs.map(quoteWinCmdArg)].join(' ');
+    proc = spawnSync(winCmd, { ...spawnOpts, shell: true });
   }
   if (proc.status === 0 && proc.stdout) {
     rawReply = proc.stdout.trim();
@@ -152,24 +166,83 @@ if (!rawReply) {
   process.exit(0);
 }
 
+function parseJsonPayload(rawText) {
+  const trimmed = rawText.trim();
+  try {
+    const direct = JSON.parse(trimmed);
+    if (direct && typeof direct === 'object') return direct;
+  } catch {
+    // Fall through to balanced-brace extraction for wrapped prose/markdown replies
+  }
+  for (let start = rawText.indexOf('{'); start !== -1; start = rawText.indexOf('{', start + 1)) {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = start; i < rawText.length; i += 1) {
+      const ch = rawText[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === '{') {
+        depth += 1;
+      } else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          try {
+            const candidate = JSON.parse(rawText.slice(start, i + 1));
+            if (candidate && typeof candidate === 'object' && Array.isArray(candidate.suggestions)) {
+              return candidate;
+            }
+          } catch {
+            // Try next opening brace
+          }
+          break;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function isValidSuggestedCommand(cmd) {
+  if (/[\r\n]/.test(cmd)) return false;
+  if (cmd.startsWith('!')) return cmd.slice(1).trim().length > 0;
+  if (!cmd.startsWith('/')) return false;
+  const name = cmd.slice(1).split(/\s+/)[0];
+  return name.length > 0 && name !== 'command-optimizer';
+}
+
 let formattedLine = '';
 try {
-  const sIdx = rawReply.indexOf('{');
-  const eIdx = rawReply.lastIndexOf('}');
-  const parsed = JSON.parse(sIdx !== -1 && eIdx > sIdx ? rawReply.slice(sIdx, eIdx + 1) : rawReply);
+  const parsed = parseJsonPayload(rawReply);
   if (parsed && Array.isArray(parsed.suggestions)) {
-    const valid = parsed.suggestions
-      .filter((s) => s && typeof s.command === 'string' && s.command.trim())
-      .slice(0, 3);
+    const seen = new Set();
+    const valid = [];
+    for (const s of parsed.suggestions) {
+      if (!s || typeof s.command !== 'string') continue;
+      const cmd = s.command.trim();
+      if (!cmd || seen.has(cmd) || !isValidSuggestedCommand(cmd)) continue;
+      seen.add(cmd);
+      valid.push({
+        command: cmd,
+        reason: typeof s.reason === 'string' ? s.reason.replace(/[\r\n]+/g, ' ').trim() : ''
+      });
+      if (valid.length === 3) break;
+    }
     if (valid.length > 0) {
       formattedLine =
         '⚡ Sonnet Command Suggestions: ' +
         valid
-          .map((s, i) => {
-            const cmd = s.command.trim();
-            const reason = typeof s.reason === 'string' ? s.reason.trim() : '';
-            return reason ? `[${i + 1}] ${cmd} (${reason})` : `[${i + 1}] ${cmd}`;
-          })
+          .map((s, i) => (s.reason ? `[${i + 1}] ${s.command} (${s.reason})` : `[${i + 1}] ${s.command}`))
           .join(' · ');
     }
   }

@@ -414,3 +414,100 @@ test('runThenSend reports failure toast when command.run throws with Effort Opti
   expect(toasts.some((t) => t.startsWith('Could not run /plan. Your prompt is back in the box'))).toBe(true)
   expect(toasts.some((t) => t.startsWith('Ran /plan.'))).toBe(false)
 })
+
+test('dismissed band does not flash stale suggestions while next uncached check runs', async ($, on) => {
+  let call = 0
+  let resolveSecond!: (v: any) => void
+  let secondStarted!: () => void
+  const secondEntered = new Promise<void>((r) => { secondStarted = r })
+  stubEngine(on, undefined, {
+    onModelComplete: () => {
+      call += 1
+      if (call === 1) {
+        return {
+          value: {
+            isAnswered: true,
+            text: JSON.stringify(REPLY),
+            usage: { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+          }
+        }
+      }
+      secondStarted()
+      return new Promise((resolve) => { resolveSecond = resolve })
+    }
+  })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await $.command.run({ command: 'command-optimizer', args: 'band' })
+
+  await $.prompt.submit({ text: PROMPT, origin: composer } as any)
+  let ui = await $.ui.mount({ ...ABOVE_PROMPT, surface: 'terminal' })
+  await ui.press({ key: 'cmd-opt-dismiss' })
+  await ui.unmount()
+
+  const pending = $.prompt.submit({ text: 'Check database migration rollback script behavior', origin: composer } as any)
+  await secondEntered
+
+  ui = await $.ui.mount({ ...ABOVE_PROMPT, surface: 'terminal' })
+  expect(await ui.find({ key: 'cmd-opt-btn-0' })).toBeUndefined()
+  await ui.unmount()
+
+  resolveSecond({
+    value: {
+      isAnswered: true,
+      text: JSON.stringify({ suggestions: [] }),
+      usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+    }
+  })
+  await pending
+})
+
+test('disabling during in-flight ask check suppresses AskUserQuestion dialog', async ($, on) => {
+  let resolveModel!: (v: any) => void
+  let modelStarted!: () => void
+  const modelEntered = new Promise<void>((r) => { modelStarted = r })
+  const got = stubEngine(on, (options) => options[0], {
+    onModelComplete: () => {
+      modelStarted()
+      return new Promise((resolve) => { resolveModel = resolve })
+    }
+  })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+
+  const pending = $.prompt.submit({ text: PROMPT, origin: composer } as any)
+  await modelEntered
+  await $.command.run({ command: 'command-optimizer', args: 'off' })
+
+  resolveModel({
+    value: {
+      isAnswered: true,
+      text: JSON.stringify(REPLY),
+      usage: { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+    }
+  })
+  await pending
+
+  expect(got.asked).toEqual([])
+  expect(got.entered.map((p) => p.text)).toEqual([PROMPT])
+})
+
+test('parses JSON suggestion block surrounded by extra braces in prose', async ($, on) => {
+  const got = stubEngine(on, (options) => options[0], {
+    onModelComplete: () => ({
+      value: {
+        isAnswered: true,
+        text:
+          'Use {command} JSON:\n```json\n' +
+          JSON.stringify({
+            suggestions: [
+              { command: '/plan', label: { bad: true }, reason: 'Plan\nmulti-file\nwork' }
+            ]
+          }) +
+          '\n```\nReturn {} when empty.',
+        usage: { input_tokens: 100, output_tokens: 40, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+      }
+    })
+  })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await $.prompt.submit({ text: PROMPT, origin: composer } as any)
+  expect(got.asked[0]).toEqual(['/plan, then my prompt', 'Just send my prompt'])
+})

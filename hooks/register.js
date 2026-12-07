@@ -129,7 +129,7 @@ async function readSwitch($) {
   try {
     if (await $.fs.exists(switchesPath)) {
       const json = JSON.parse(String(await $.fs.read(switchesPath)))
-      switchedOff = json[NAME] === false
+      switchedOff = Boolean(json && typeof json === 'object' && json[NAME] === false)
     } else {
       switchedOff = false
     }
@@ -194,14 +194,57 @@ function isKnownCommand(cmd) {
   return name !== NAME && !ownedByPartner(name) && knownCommands.has(name)
 }
 
+function parseJsonPayload(rawText) {
+  const trimmed = rawText.trim()
+  try {
+    const direct = JSON.parse(trimmed)
+    if (direct && typeof direct === 'object') return direct
+  } catch {
+    // Fall through to balanced-brace extraction for wrapped prose/markdown replies
+  }
+  for (let start = rawText.indexOf('{'); start !== -1; start = rawText.indexOf('{', start + 1)) {
+    let depth = 0
+    let inString = false
+    let escaped = false
+    for (let i = start; i < rawText.length; i += 1) {
+      const ch = rawText[i]
+      if (inString) {
+        if (escaped) {
+          escaped = false
+        } else if (ch === '\\') {
+          escaped = true
+        } else if (ch === '"') {
+          inString = false
+        }
+        continue
+      }
+      if (ch === '"') {
+        inString = true
+      } else if (ch === '{') {
+        depth += 1
+      } else if (ch === '}') {
+        depth -= 1
+        if (depth === 0) {
+          try {
+            const candidate = JSON.parse(rawText.slice(start, i + 1))
+            if (candidate && typeof candidate === 'object' && Array.isArray(candidate.suggestions)) {
+              return candidate
+            }
+          } catch {
+            // Try next opening brace
+          }
+          break
+        }
+      }
+    }
+  }
+  return null
+}
+
 function parseSuggestions(rawText) {
   if (!rawText || typeof rawText !== 'string') return []
   try {
-    const startIdx = rawText.indexOf('{')
-    const endIdx = rawText.lastIndexOf('}')
-    const jsonSlice =
-      startIdx !== -1 && endIdx > startIdx ? rawText.slice(startIdx, endIdx + 1) : rawText.trim()
-    const parsed = JSON.parse(jsonSlice)
+    const parsed = parseJsonPayload(rawText)
     if (!parsed || !Array.isArray(parsed.suggestions)) return []
     const seen = new Set()
     const out = []
@@ -210,12 +253,13 @@ function parseSuggestions(rawText) {
       const cmd = item.command.trim()
       if (!cmd || seen.has(cmd) || !isKnownCommand(cmd)) continue
       seen.add(cmd)
+      const rawLabel = typeof item.label === 'string' ? item.label.replace(/[\r\n]+/g, ' ').trim() : ''
+      const rawReason = typeof item.reason === 'string' ? item.reason.replace(/[\r\n]+/g, ' ').trim() : ''
       out.push({
         command: cmd,
         kind: cmd.startsWith('!') ? 'cli' : 'slash',
-        label: String(item.label || cmd).trim().slice(0, 32) || cmd.slice(0, 32),
-        reason: String(item.reason || 'Recommended for this prompt')
-          .trim()
+        label: (rawLabel || cmd).slice(0, 32) || cmd.slice(0, 32),
+        reason: (rawReason || 'Recommended for this prompt')
           .replace(/\s*[—–]\s*/g, ', ')
           .slice(0, 90)
       })
@@ -331,11 +375,13 @@ async function evaluatePrompt($, promptText) {
   checking = true
   setStatus($, 'Sonnet is checking for useful commands…')
   if (mode === 'band') {
+    suggestions = []
     dismissed = false
     $.ui.invalidate('ui.render')
   }
 
   const reply = await lastReply($)
+  if (seq !== checkSeq) return []
   let response = null
   try {
     response = await $.model.complete({
@@ -360,7 +406,7 @@ async function evaluatePrompt($, promptText) {
     $.ui.log('command-optimizer: model call refused: ' + String(err && err.message), { to: 'debug' })
     response = null
   } finally {
-    setStatus($, undefined)
+    if (seq === checkSeq) setStatus($, undefined)
   }
 
   totalChecks += 1
@@ -520,9 +566,10 @@ export function register(on, options) {
     try {
       const listed = await $.command.list()
       if (Array.isArray(listed)) {
-        sessionCommands = listed.map((c) => ({ name: c.name || '', description: c.description || '' }))
-        const names = new Set(listed.map((c) => normalizeName(c.name)))
-        const owners = new Set(listed.map((c) => c.plugin).filter(Boolean))
+        const entries = listed.filter((c) => c && typeof c === 'object')
+        sessionCommands = entries.map((c) => ({ name: c.name || '', description: c.description || '' }))
+        const names = new Set(entries.map((c) => normalizeName(c.name)))
+        const owners = new Set(entries.map((c) => c.plugin).filter(Boolean))
         partners = Object.keys(PARTNERS).filter((p) => names.has(p) || owners.has(p))
         sessionCommands = sessionCommands.filter((c) => !ownedByPartner(normalizeName(c.name)))
         knownCommands = new Set([
@@ -656,7 +703,10 @@ export function register(on, options) {
     }
 
     // ask: Sonnet checks before Claude starts
-    const current = await evaluatePrompt($, promptText)
+    const checkTask = evaluatePrompt($, promptText)
+    const runSeq = checkSeq
+    const current = await checkTask
+    if (runSeq !== checkSeq || !enabled || switchedOff) return next(e)
     recordPrompt()
     if (current.length === 0) return next(e)
     return askBeforeSending($, e, next, current)

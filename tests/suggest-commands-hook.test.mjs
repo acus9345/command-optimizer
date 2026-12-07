@@ -35,9 +35,9 @@ process.stdout.write(${JSON.stringify(replyText)});
   return { dir, argsLogPath, stdinLogPath };
 }
 
-function runHook(inputObj, envOverrides = {}) {
+function runHookRaw(rawInput, envOverrides = {}) {
   return spawnSync(process.execPath, [HOOK_PATH], {
-    input: JSON.stringify(inputObj),
+    input: rawInput,
     encoding: 'utf8',
     env: {
       ...process.env,
@@ -46,6 +46,10 @@ function runHook(inputObj, envOverrides = {}) {
       ...envOverrides
     }
   });
+}
+
+function runHook(inputObj, envOverrides = {}) {
+  return runHookRaw(JSON.stringify(inputObj), envOverrides);
 }
 
 describe('scripts/suggest-commands-hook.mjs', () => {
@@ -78,6 +82,7 @@ describe('scripts/suggest-commands-hook.mjs', () => {
         { [pathKey]: fake.dir, CMD_OPTIMIZER_MODEL: 'haiku' }
       );
       assert.equal(res.status, 0, res.stderr);
+      assert.equal(res.stderr.includes('DEP0190'), false, res.stderr);
       const out = JSON.parse(res.stdout);
       assert.equal(
         out.systemMessage,
@@ -105,6 +110,47 @@ describe('scripts/suggest-commands-hook.mjs', () => {
       );
       assert.equal(res.status, 0);
       assert.equal(res.stdout, '');
+    } finally {
+      fs.rmSync(fake.dir, { recursive: true, force: true });
+      fs.rmSync(stateFile, { force: true });
+    }
+  });
+
+  test('handles null JSON stdin without crashing and filters invalid/duplicate/wrapped suggestions', () => {
+    const nullRes = runHookRaw('null');
+    assert.equal(nullRes.status, 0, nullRes.stderr);
+    assert.equal(nullRes.stdout, '');
+
+    const sessionId = `hook-filter-${Date.now()}`;
+    const stateFile = path.join(os.tmpdir(), `claude-cmd-optimizer-${sessionId}.json`);
+    const reply =
+      'Note {example}:\n' +
+      JSON.stringify({
+        suggestions: [
+          { command: 'Consider planning', reason: 'not a slash or bang command' },
+          { command: '!', reason: 'empty shell command' },
+          { command: '/plan\n!rm -rf /', reason: 'multiline injection' },
+          { command: '/command-optimizer', reason: 'self reference' },
+          { command: '/plan', reason: 'Design\nauth refactor' },
+          { command: '/plan', reason: 'Duplicate should be ignored' },
+          { command: '!npm test', reason: 'Verify suite' }
+        ]
+      }) +
+      '\nFallback: {}';
+    const fake = makeFakeClaudeDir(reply);
+    try {
+      const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === 'path') || 'PATH';
+      const res = runHook(
+        { prompt: 'Refactor the JWT authentication middleware across all routes', session_id: sessionId },
+        { [pathKey]: fake.dir }
+      );
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(res.stderr.includes('DEP0190'), false, res.stderr);
+      const out = JSON.parse(res.stdout);
+      assert.equal(
+        out.systemMessage,
+        '⚡ Sonnet Command Suggestions: [1] /plan (Design auth refactor) · [2] !npm test (Verify suite)'
+      );
     } finally {
       fs.rmSync(fake.dir, { recursive: true, force: true });
       fs.rmSync(stateFile, { force: true });
